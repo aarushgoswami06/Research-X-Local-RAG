@@ -3,6 +3,7 @@ const API_BASE = "http://127.0.0.1:8000";
 
 const $ = (id) => document.getElementById(id);
 
+// ---------- DOM elements ----------
 
 const fileInput = $("file-input");
 const dropZone = $("drop-zone");
@@ -34,9 +35,14 @@ const refreshButton = $("refresh-documents");
 
 let currentAnswer = "";
 let indexedDocuments = [];
+
 let activeController = null;
+
 let lastRenderTime = 0;
 let renderScheduled = false;
+let renderTimer = null;
+
+const RENDER_INTERVAL = 50;
 
 // ---------- API helper ----------
 
@@ -75,7 +81,6 @@ function renderResearchAnswer(markdown) {
     return;
   }
 
-  // Safe fallback if rendering libraries have not loaded.
   if (
     typeof marked === "undefined" ||
     typeof DOMPurify === "undefined"
@@ -90,7 +95,6 @@ function renderResearchAnswer(markdown) {
       breaks: true,
     });
 
-    // Sanitize generated HTML before inserting it.
     const cleanHTML = DOMPurify.sanitize(html, {
       USE_PROFILES: { html: true },
       ADD_ATTR: ["target", "rel"],
@@ -98,22 +102,24 @@ function renderResearchAnswer(markdown) {
 
     answerNode.innerHTML = cleanHTML;
 
-    // Make external links safer.
+    // Secure external links.
     answerNode.querySelectorAll("a").forEach((link) => {
-      const url = new URL(link.href, window.location.href);
+      try {
+        const url = new URL(link.href, window.location.href);
 
-      if (url.protocol === "http:" || url.protocol === "https:") {
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-      } else {
+        if (url.protocol === "http:" || url.protocol === "https:") {
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        } else {
+          link.removeAttribute("href");
+        }
+      } catch {
         link.removeAttribute("href");
       }
     });
 
-    // Render mathematical expressions if KaTeX is available.
-    if (
-      typeof renderMathInElement === "function"
-    ) {
+    // Render mathematical expressions.
+    if (typeof renderMathInElement === "function") {
       renderMathInElement(answerNode, {
         delimiters: [
           { left: "$$", right: "$$", display: true },
@@ -139,21 +145,42 @@ function renderResearchAnswer(markdown) {
   }
 }
 
-// Throttle Markdown rendering while tokens arrive.
-// This avoids repeatedly rebuilding the entire report for every token.
+// ---------- Streaming render scheduler ----------
+
 function scheduleAnswerRender() {
   if (renderScheduled) return;
 
   const now = performance.now();
-  const delay = Math.max(0, 120 - (now - lastRenderTime));
+
+  const delay = Math.max(
+    0,
+    RENDER_INTERVAL - (now - lastRenderTime)
+  );
 
   renderScheduled = true;
 
-  window.setTimeout(() => {
+  renderTimer = window.setTimeout(() => {
     renderScheduled = false;
+    renderTimer = null;
+
     lastRenderTime = performance.now();
+
     renderResearchAnswer(currentAnswer);
+
   }, delay);
+}
+
+function flushAnswerRender() {
+  if (renderTimer !== null) {
+    window.clearTimeout(renderTimer);
+  }
+
+  renderTimer = null;
+  renderScheduled = false;
+
+  lastRenderTime = performance.now();
+
+  renderResearchAnswer(currentAnswer);
 }
 
 // ---------- Status helpers ----------
@@ -165,6 +192,7 @@ function setUploadMessage(message, isError = false) {
 
 function setConnectionStatus(message, isError = false) {
   connectionLabel.textContent = message;
+
   connectionLabel.classList.toggle("text-danger", isError);
   connectionLabel.classList.toggle("text-success", !isError);
 }
@@ -179,10 +207,7 @@ async function checkHealth() {
       !health.chat_model_available ||
       !health.embedding_model_available
     ) {
-      setConnectionStatus(
-        "Model missing — check Ollama",
-        true
-      );
+      setConnectionStatus("Model missing — check Ollama", true);
       return;
     }
 
@@ -208,6 +233,7 @@ function renderDocuments(documents) {
 
   if (!documents.length) {
     const empty = document.createElement("p");
+
     empty.className = "empty-library";
     empty.textContent =
       "Your indexed research papers will appear here.";
@@ -237,13 +263,11 @@ function renderDocuments(documents) {
     info.append(name, meta);
 
     const remove = document.createElement("button");
+
     remove.className = "delete-doc";
     remove.type = "button";
     remove.title = `Remove ${doc.filename}`;
-    remove.setAttribute(
-      "aria-label",
-      `Remove ${doc.filename}`
-    );
+    remove.setAttribute("aria-label", `Remove ${doc.filename}`);
     remove.textContent = "×";
 
     remove.addEventListener("click", () => {
@@ -309,10 +333,7 @@ async function uploadFiles(files) {
   });
 
   if (!pdfs.length) {
-    setUploadMessage(
-      "Choose one or more PDF files.",
-      true
-    );
+    setUploadMessage("Choose one or more PDF files.", true);
     return;
   }
 
@@ -326,6 +347,7 @@ async function uploadFiles(files) {
       }`,
       true
     );
+
     return;
   }
 
@@ -382,12 +404,12 @@ async function uploadFiles(files) {
   }
 }
 
-// File input selection.
+// ---------- File input and drag/drop ----------
+
 fileInput.addEventListener("change", (event) => {
   uploadFiles(event.target.files);
 });
 
-// Drag and drop.
 dropZone.addEventListener("dragover", (event) => {
   event.preventDefault();
   dropZone.classList.add("dragging");
@@ -414,8 +436,10 @@ function addSourceCards(sources) {
 
   if (!sources.length) {
     const empty = document.createElement("p");
+
     empty.className = "text-muted";
     empty.textContent = "No sources were returned.";
+
     sourcesNode.append(empty);
     return;
   }
@@ -424,9 +448,7 @@ function addSourceCards(sources) {
     const card = document.createElement("div");
     card.className = "source-card";
 
-    const type = String(
-      source.type || "PDF"
-    ).toUpperCase();
+    const type = String(source.type || "PDF").toUpperCase();
 
     const file = document.createElement("div");
     file.className = "source-file";
@@ -467,18 +489,21 @@ function addSourceCards(sources) {
           card.append(link);
         }
       } catch {
-        // Ignore malformed source URLs.
+        // Ignore malformed URLs.
       }
 
     } else if (source.chunk_index != null) {
       const chunk = document.createElement("div");
+
       chunk.className = "source-distance";
       chunk.textContent = `Chunk ${source.chunk_index}`;
+
       card.append(chunk);
     }
 
     if (Number.isFinite(source.distance)) {
       const distance = document.createElement("div");
+
       distance.className = "source-distance";
       distance.textContent =
         `Cosine distance: ${source.distance.toFixed(4)}`;
@@ -497,7 +522,7 @@ function parseSSEEvent(rawEvent) {
 
   const dataLines = lines
     .filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice(5).trim());
+    .map((line) => line.slice(5).trimStart());
 
   if (!dataLines.length) return null;
 
@@ -505,9 +530,13 @@ function parseSSEEvent(rawEvent) {
 
   try {
     return JSON.parse(data);
+
   } catch (error) {
     console.error("Invalid SSE JSON:", data, error);
-    throw new Error("The server sent an invalid research response.");
+
+    throw new Error(
+      "The server sent an invalid research response."
+    );
   }
 }
 
@@ -530,6 +559,7 @@ function processResearchEvent(payload) {
     case "token": {
       if (typeof payload.content === "string") {
         currentAnswer += payload.content;
+
         scheduleAnswerRender();
 
         answerStatus.textContent =
@@ -540,7 +570,7 @@ function processResearchEvent(payload) {
     }
 
     case "done": {
-      renderResearchAnswer(currentAnswer);
+      flushAnswerRender();
 
       answerStatus.textContent =
         "Research response complete.";
@@ -556,9 +586,11 @@ function processResearchEvent(payload) {
 
     case "warning": {
       answerStatus.textContent =
-        payload.message || "Some research sources were unavailable.";
+        payload.message ||
+        "Some research sources were unavailable.";
 
       console.warn("[Research X]", payload.message);
+
       break;
     }
 
@@ -574,7 +606,9 @@ function processResearchEvent(payload) {
 // ---------- Stream research response ----------
 
 async function streamResearch(query, scope) {
-  activeController = new AbortController();
+  const controller = new AbortController();
+
+  activeController = controller;
 
   const response = await fetch(
     `${API_BASE}/api/research/stream`,
@@ -591,7 +625,7 @@ async function streamResearch(query, scope) {
         scope,
       }),
 
-      signal: activeController.signal,
+      signal: controller.signal,
     }
   );
 
@@ -603,7 +637,7 @@ async function streamResearch(query, scope) {
       const data = await response.json();
       message = data.detail || message;
     } catch {
-      // Keep the default error message.
+      // Keep default error.
     }
 
     throw new Error(message);
@@ -621,6 +655,20 @@ async function streamResearch(query, scope) {
   let buffer = "";
   let receivedDoneEvent = false;
 
+  function processRawEvent(rawEvent) {
+    if (!rawEvent.trim()) return;
+
+    const payload = parseSSEEvent(rawEvent);
+
+    if (!payload) return;
+
+    processResearchEvent(payload);
+
+    if (payload.type === "done") {
+      receivedDoneEvent = true;
+    }
+  }
+
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -631,53 +679,67 @@ async function streamResearch(query, scope) {
         stream: true,
       });
 
-      // Handle both LF and CRLF event separators.
       const events = buffer.split(/\r?\n\r?\n/);
 
       buffer = events.pop() || "";
 
       for (const rawEvent of events) {
-        if (!rawEvent.trim()) continue;
-
-        const payload = parseSSEEvent(rawEvent);
-
-        if (payload) {
-          processResearchEvent(payload);
-
-          if (payload.type === "done") {
-            receivedDoneEvent = true;
-          }
-        }
+        processRawEvent(rawEvent);
       }
     }
 
-    // Process the final incomplete buffer.
+    // Flush any remaining decoder bytes.
     buffer += decoder.decode();
 
+    // Process every remaining complete or incomplete event.
     if (buffer.trim()) {
-      const payload = parseSSEEvent(buffer);
+      const remainingEvents = buffer.split(/\r?\n\r?\n/);
 
-      if (payload) {
-        processResearchEvent(payload);
-
-        if (payload.type === "done") {
-          receivedDoneEvent = true;
-        }
+      for (const rawEvent of remainingEvents) {
+        processRawEvent(rawEvent);
       }
     }
 
-    // Always perform a final render.
-    renderResearchAnswer(currentAnswer);
+    flushAnswerRender();
 
     if (!receivedDoneEvent && currentAnswer) {
       answerStatus.textContent =
         "Connection closed after receiving the answer.";
     }
 
+    if (!receivedDoneEvent && !currentAnswer) {
+      throw new Error(
+        "The stream ended before an answer was generated."
+      );
+    }
+
   } finally {
     reader.releaseLock();
-    activeController = null;
+
+    if (activeController === controller) {
+      activeController = null;
+    }
   }
+}
+
+// ---------- Reset research UI ----------
+
+function resetResearchOutput() {
+  currentAnswer = "";
+
+  lastRenderTime = 0;
+
+  if (renderTimer !== null) {
+    window.clearTimeout(renderTimer);
+  }
+
+  renderTimer = null;
+  renderScheduled = false;
+
+  answerNode.replaceChildren();
+  sourcesNode.replaceChildren();
+
+  sourceCount.textContent = "0 SOURCES";
 }
 
 // ---------- Research form ----------
@@ -718,15 +780,13 @@ researchForm.addEventListener("submit", async (event) => {
     return;
   }
 
-  // Reset previous answer.
-  currentAnswer = "";
-  lastRenderTime = 0;
-  renderScheduled = false;
+  // Cancel the previous request if one is still active.
+  if (activeController) {
+    activeController.abort();
+    activeController = null;
+  }
 
-  answerNode.replaceChildren();
-  sourcesNode.replaceChildren();
-
-  sourceCount.textContent = "0 SOURCES";
+  resetResearchOutput();
 
   answerSection.hidden = false;
 
@@ -761,6 +821,7 @@ researchForm.addEventListener("submit", async (event) => {
 
   } finally {
     searchButton.disabled = false;
+
     searchButton.innerHTML =
       'Research <span>↗</span>';
 
@@ -781,7 +842,8 @@ copyButton.addEventListener("click", async () => {
     copyButton.textContent = "Copied";
 
     window.setTimeout(() => {
-      copyButton.textContent = previousText || "Copy answer";
+      copyButton.textContent =
+        previousText || "Copy answer";
     }, 1500);
 
   } catch (error) {
@@ -797,15 +859,12 @@ copyButton.addEventListener("click", async () => {
 newResearchButton.addEventListener("click", () => {
   if (activeController) {
     activeController.abort();
+    activeController = null;
   }
 
   queryInput.value = "";
-  currentAnswer = "";
 
-  answerNode.replaceChildren();
-  sourcesNode.replaceChildren();
-
-  sourceCount.textContent = "0 SOURCES";
+  resetResearchOutput();
 
   answerStatus.textContent = "";
   answerSection.hidden = true;
