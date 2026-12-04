@@ -33,7 +33,7 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
 KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
 NUM_CTX = int(os.getenv("NUM_CTX", "4096"))
-NUM_PREDICT = int(os.getenv("NUM_PREDICT", "700"))
+NUM_PREDICT = int(os.getenv("NUM_PREDICT", "4096"))
 TOP_K = int(os.getenv("TOP_K", "5"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "24"))
@@ -87,7 +87,9 @@ def save_documents(data: dict) -> None:
     temp_path.replace(METADATA_FILE)
 
 
-def chunk_page(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
+def chunk_page(
+    text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP
+) -> list[str]:
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return []
@@ -115,7 +117,7 @@ async def ollama_embed(texts: list[str]) -> list[list[float]]:
     timeout = httpx.Timeout(180.0, connect=10.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         for offset in range(0, len(texts), EMBED_BATCH_SIZE):
-            batch = texts[offset:offset + EMBED_BATCH_SIZE]
+            batch = texts[offset : offset + EMBED_BATCH_SIZE]
             response = await client.post(
                 f"{OLLAMA_URL}/api/embed",
                 json={
@@ -131,21 +133,35 @@ async def ollama_embed(texts: list[str]) -> list[list[float]]:
                 )
             vectors = response.json().get("embeddings", [])
             if len(vectors) != len(batch):
-                raise RuntimeError("Ollama returned an unexpected number of embeddings.")
+                raise RuntimeError(
+                    "Ollama returned an unexpected number of embeddings."
+                )
             all_vectors.extend(vectors)
     return all_vectors
 
 
 def extract_pdf(path: Path) -> tuple[list[dict], int]:
     pages = []
+
     with fitz.open(path) as pdf:
         if pdf.is_encrypted:
             raise ValueError("Password-protected PDFs are not supported.")
+
         total_pages = len(pdf)
+
+        print(f"\n[PDF DEBUG] File: {path.name}")
+        print(f"[PDF DEBUG] Total PDF pages: {total_pages}")
+
         for page_no, page in enumerate(pdf, start=1):
             text = page.get_text("text").strip()
+
+            print(f"[PDF DEBUG] Page {page_no}: " f"{len(text)} extracted characters")
+
             if text:
                 pages.append({"page": page_no, "text": text})
+
+    print(f"[PDF DEBUG] Pages with text: {len(pages)}")
+
     return pages, total_pages
 
 
@@ -161,8 +177,7 @@ async def health():
             response = await client.get(f"{OLLAMA_URL}/api/tags")
             response.raise_for_status()
             models = [
-                item.get("name", "")
-                for item in response.json().get("models", [])
+                item.get("name", "") for item in response.json().get("models", [])
             ]
         return {
             "status": "ok",
@@ -213,7 +228,9 @@ async def upload_document(file: UploadFile = File(...)):
             detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
         )
     if not content.startswith(b"%PDF-"):
-        raise HTTPException(status_code=400, detail="The file does not have a valid PDF signature.")
+        raise HTTPException(
+            status_code=400, detail="The file does not have a valid PDF signature."
+        )
 
     document_id = str(uuid.uuid4())
     stored_path = UPLOAD_DIR / f"{document_id}.pdf"
@@ -230,12 +247,14 @@ async def upload_document(file: UploadFile = File(...)):
         chunks = []
         for page in pages:
             for index, text in enumerate(chunk_page(page["text"]), start=1):
-                chunks.append({
-                    "id": f"{document_id}_p{page['page']}_c{index}",
-                    "text": text,
-                    "page": page["page"],
-                    "chunk_index": index,
-                })
+                chunks.append(
+                    {
+                        "id": f"{document_id}_p{page['page']}_c{index}",
+                        "text": text,
+                        "page": page["page"],
+                        "chunk_index": index,
+                    }
+                )
 
         vectors = await ollama_embed([item["text"] for item in chunks])
         collection.upsert(
@@ -254,6 +273,7 @@ async def upload_document(file: UploadFile = File(...)):
         )
 
         from datetime import datetime, timezone
+
         record = {
             "document_id": document_id,
             "filename": original_name,
@@ -319,132 +339,338 @@ async def retrieve_sources(query: str, top_k: int) -> list[dict]:
     distances = (result.get("distances") or [[]])[0]
     for idx, text in enumerate(documents):
         meta = metadatas[idx] or {}
-        sources.append({
-            "chunk_id": ids[idx],
-            "filename": meta.get("filename", "Unknown document"),
-            "document_id": meta.get("document_id", ""),
-            "page": meta.get("page"),
-            "chunk_index": meta.get("chunk_index"),
-            "text": text,
-            "distance": distances[idx] if idx < len(distances) else None,
-        })
+        sources.append(
+            {
+                "chunk_id": ids[idx],
+                "filename": meta.get("filename", "Unknown document"),
+                "document_id": meta.get("document_id", ""),
+                "page": meta.get("page"),
+                "chunk_index": meta.get("chunk_index"),
+                "text": text,
+                "distance": distances[idx] if idx < len(distances) else None,
+            }
+        )
     return sources
 
 
-
-
 async def search_web(query: str) -> list[dict]:
-    """Free, keyless metasearch via DDGS. Public search engines may rate-limit requests."""
-    def run_search():
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=WEB_SEARCH_RESULTS))
+    """
+    Free web search using DDGS.
+    Uses automatic provider selection and a regional fallback.
+    """
 
-    try:
-        raw_results = await asyncio.to_thread(run_search)
-    except Exception as exc:
-        raise RuntimeError(f"Free web search failed: {exc}") from exc
+    def run_search(region: str):
+        with DDGS(timeout=15) as ddgs:
+            return list(
+                ddgs.text(
+                    query=query,
+                    region=region,
+                    safesearch="moderate",
+                    max_results=max(WEB_SEARCH_RESULTS, 8),
+                    backend="auto",
+                )
+            )
 
-    # Keep only ordinary HTTP(S) links and avoid duplicate URLs.
+    raw_results = []
+    errors = []
+
+    # First attempt: India-oriented results.
+    for region in ("in-en", "wt-wt"):
+        try:
+            raw_results = await asyncio.to_thread(run_search, region)
+
+            if raw_results:
+                print(
+                    f"[WEB SEARCH] Found {len(raw_results)} results "
+                    f"using region {region}"
+                )
+                break
+
+        except Exception as exc:
+            errors.append(f"{region}: {exc}")
+            print(f"[WEB SEARCH] {region} failed: {exc}")
+
+    if not raw_results:
+        if errors:
+            raise RuntimeError(
+                "Web search providers could not return results. " + " | ".join(errors)
+            )
+
+        print("[WEB SEARCH] Search returned zero results.")
+        return []
+
     results = []
     seen = set()
+
     for item in raw_results:
         url = (item.get("href") or item.get("url") or "").strip()
+
+        if not url:
+            continue
+
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or url in seen:
+
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             continue
+
         if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
             continue
+
         try:
             address = ipaddress.ip_address(host)
+
             if not address.is_global:
                 continue
+
         except ValueError:
             pass
-        seen.add(url)
-        results.append({
-            "title": (item.get("title") or "Untitled result")[:300],
-            "url": url,
-            "snippet": (item.get("body") or item.get("snippet") or "")[:1200],
-        })
+
+        normalized_url = url.split("#")[0]
+
+        if normalized_url in seen:
+            continue
+
+        seen.add(normalized_url)
+
+        results.append(
+            {
+                "title": (item.get("title") or "Untitled result")[:300],
+                "url": normalized_url,
+                "snippet": (item.get("body") or item.get("snippet") or "")[:1500],
+            }
+        )
+
+        if len(results) >= WEB_SEARCH_RESULTS:
+            break
+
+    print(f"[WEB SEARCH] Returning {len(results)} usable results.")
+
     return results
 
 
 async def fetch_web_pages(results: list[dict]) -> list[dict]:
-    """Fetch result pages with bounded concurrency and extract readable text."""
-    headers = {
-        "User-Agent": "ResearchX/1.0 (local research assistant; page retrieval)"
-    }
-    limits = httpx.Limits(max_connections=6, max_keepalive_connections=3)
-    timeout = httpx.Timeout(12.0, connect=5.0)
+    """
+    Fetch web pages concurrently and extract readable text.
+    Search snippets remain available when a website blocks access.
+    """
 
-    async def fetch_one(client: httpx.AsyncClient, result: dict):
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
+        ),
+        "Accept": ("text/html,application/xhtml+xml," "text/plain;q=0.9,*/*;q=0.8"),
+    }
+
+    limits = httpx.Limits(
+        max_connections=5,
+        max_keepalive_connections=3,
+    )
+
+    timeout = httpx.Timeout(
+        15.0,
+        connect=7.0,
+    )
+
+    async def fetch_one(
+        client: httpx.AsyncClient,
+        result: dict,
+    ):
+        fallback = {
+            **result,
+            "content": result.get("snippet", ""),
+            "retrieved": False,
+        }
+
         try:
-            response = await client.get(result["url"], follow_redirects=True)
+            response = await client.get(
+                result["url"],
+                follow_redirects=True,
+            )
+
             response.raise_for_status()
+
             content_type = response.headers.get("content-type", "").lower()
+
             if "text/html" not in content_type and "text/plain" not in content_type:
-                return {**result, "content": result["snippet"], "retrieved": False}
-            soup = BeautifulSoup(response.text, "html.parser")
-            for node in soup(["script", "style", "nav", "footer", "header", "noscript", "svg"]):
-                node.decompose()
-            main = soup.find("main") or soup.find("article") or soup.body or soup
-            text = re.sub(r"\s+", " ", main.get_text(" ", strip=True))
-            text = text[:WEB_PAGE_CHAR_LIMIT]
+                return fallback
+
+            if "text/plain" in content_type:
+                text = response.text
+
+            else:
+                soup = BeautifulSoup(
+                    response.text,
+                    "html.parser",
+                )
+
+                for node in soup(
+                    [
+                        "script",
+                        "style",
+                        "nav",
+                        "footer",
+                        "header",
+                        "noscript",
+                        "svg",
+                        "form",
+                        "iframe",
+                    ]
+                ):
+                    node.decompose()
+
+                main = soup.find("main") or soup.find("article") or soup.body or soup
+
+                text = main.get_text(
+                    " ",
+                    strip=True,
+                )
+
+                if soup.title:
+                    page_title = soup.title.get_text(
+                        " ",
+                        strip=True,
+                    )
+                else:
+                    page_title = result["title"]
+
+                result = {
+                    **result,
+                    "title": page_title[:300],
+                }
+
+            text = re.sub(r"\s+", " ", text).strip()
+
+            if len(text) < 150:
+                return fallback
+
             return {
                 **result,
-                "title": (soup.title.get_text(" ", strip=True) if soup.title else result["title"])[:300],
-                "content": text if len(text) > 200 else result["snippet"],
-                "retrieved": len(text) > 200,
+                "content": text[:WEB_PAGE_CHAR_LIMIT],
+                "retrieved": True,
             }
-        except Exception:
-            return {**result, "content": result["snippet"], "retrieved": False}
+
+        except Exception as exc:
+            print(f"[WEB FETCH] Could not fetch " f"{result.get('url')}: {exc}")
+
+            return fallback
 
     async with httpx.AsyncClient(
-        headers=headers, timeout=timeout, limits=limits
+        headers=headers,
+        timeout=timeout,
+        limits=limits,
     ) as client:
-        return await asyncio.gather(*(fetch_one(client, item) for item in results))
+
+        pages = await asyncio.gather(
+            *[fetch_one(client, item) for item in results],
+            return_exceptions=True,
+        )
+
+    usable_pages = []
+
+    for index, page in enumerate(pages):
+        if isinstance(page, Exception):
+            print(f"[WEB FETCH] Unexpected page error: {page}")
+            usable_pages.append(
+                {
+                    **results[index],
+                    "content": results[index].get("snippet", ""),
+                    "retrieved": False,
+                }
+            )
+        else:
+            usable_pages.append(page)
+
+    print(f"[WEB FETCH] Processed {len(usable_pages)} pages.")
+
+    return usable_pages
 
 
-async def retrieve_web_evidence(query: str, top_k: int) -> list[dict]:
+async def retrieve_web_evidence(
+    query: str,
+    top_k: int,
+) -> list[dict]:
+    """
+    Search the web, extract pages, rank them using local embeddings,
+    and return the most relevant evidence.
+    """
+
     results = await search_web(query)
+
     if not results:
         return []
+
     pages = await fetch_web_pages(results)
-    usable = [page for page in pages if page.get("content")]
+
+    usable = [page for page in pages if page.get("content", "").strip()]
+
     if not usable:
         return []
 
-    # Embed page extracts locally and rank semantically against the user's question.
-    page_texts = [page["content"][:WEB_PAGE_CHAR_LIMIT] for page in usable]
-    vectors = await ollama_embed(page_texts + [query])
+    # Keep ranking inputs compact to reduce embedding latency.
+    ranking_texts = [page["content"][:1800] for page in usable]
+
+    # Generate page embeddings and the query embedding locally.
+    vectors = await ollama_embed(ranking_texts + [query])
+
+    if len(vectors) != len(usable) + 1:
+        raise RuntimeError("Unexpected number of web search embeddings returned.")
+
     query_vector = vectors[-1]
     page_vectors = vectors[:-1]
 
-    # Cosine distance, implemented locally to avoid an extra database round-trip.
     import math
+
     def cosine_distance(a, b):
+        if len(a) != len(b):
+            return 1.0
+
         dot = sum(x * y for x, y in zip(a, b))
-        na = math.sqrt(sum(x * x for x in a))
-        nb = math.sqrt(sum(y * y for y in b))
-        return 1.0 - (dot / (na * nb)) if na and nb else 1.0
+
+        norm_a = math.sqrt(sum(x * x for x in a))
+
+        norm_b = math.sqrt(sum(y * y for y in b))
+
+        if not norm_a or not norm_b:
+            return 1.0
+
+        return 1.0 - (dot / (norm_a * norm_b))
 
     ranked = []
-    for page, vector in zip(usable, page_vectors):
-        ranked.append((cosine_distance(query_vector, vector), page))
-    ranked.sort(key=lambda pair: pair[0])
+
+    for page, vector in zip(
+        usable,
+        page_vectors,
+    ):
+        distance = cosine_distance(
+            query_vector,
+            vector,
+        )
+
+        ranked.append((distance, page))
+
+    ranked.sort(key=lambda item: item[0])
 
     evidence = []
+
     for distance, page in ranked[:top_k]:
-        evidence.append({
-            "filename": page["title"],
-            "page": None,
-            "chunk_index": None,
-            "text": page["content"],
-            "distance": distance,
-            "url": page["url"],
-            "retrieved": page["retrieved"],
-        })
+
+        evidence.append(
+            {
+                "filename": page["title"],
+                "page": None,
+                "chunk_index": None,
+                # Preserve the larger extract for answer generation.
+                "text": page["content"][:WEB_PAGE_CHAR_LIMIT],
+                "distance": distance,
+                "url": page["url"],
+                "retrieved": page["retrieved"],
+            }
+        )
+
+    print(f"[WEB RETRIEVAL] Returning " f"{len(evidence)} ranked sources.")
+
     return evidence
 
 
@@ -453,32 +679,78 @@ async def research_stream(request: ResearchRequest):
     query = request.query.strip()
     scope = request.scope
     if scope in {"library", "both"} and collection.count() == 0 and scope == "library":
-        raise HTTPException(status_code=400, detail="Upload and index at least one PDF first.")
+        raise HTTPException(
+            status_code=400, detail="Upload and index at least one PDF first."
+        )
 
     async def event_stream() -> AsyncIterator[str]:
         def event(payload: dict) -> str:
             return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
         try:
+
             sources = []
+            web_error = None
+
+            # 1. Retrieve uploaded PDF evidence.
             if scope in {"library", "both"} and collection.count() > 0:
-                library_sources = await retrieve_sources(query, request.top_k or TOP_K)
+                library_sources = await retrieve_sources(
+                    query,
+                    request.top_k or TOP_K,
+                )
+
                 for item in library_sources:
                     item["source_type"] = "PDF"
+
                 sources.extend(library_sources)
 
+            # 2. Retrieve web evidence independently.
             if scope in {"web", "both"}:
-                web_sources = await retrieve_web_evidence(query, request.top_k or TOP_K)
-                for item in web_sources:
-                    item["source_type"] = "WEB"
-                sources.extend(web_sources)
+                try:
+                    web_sources = await retrieve_web_evidence(
+                        query,
+                        request.top_k or TOP_K,
+                    )
 
+                    for item in web_sources:
+                        item["source_type"] = "WEB"
+
+                    sources.extend(web_sources)
+
+                    if not web_sources:
+                        web_error = "Web search returned no usable results."
+
+                except Exception as exc:
+                    web_error = str(exc)
+
+                    print(f"[WEB RETRIEVAL ERROR] {web_error}")
+
+            # 3. Do not silently continue without evidence.
             if not sources:
-                yield event({
-                    "type": "error",
-                    "message": "No evidence was retrieved. Check your indexed PDFs or try web search again.",
-                })
+                message = (
+                    "No research evidence was retrieved. "
+                    "Try another question or check the web search connection."
+                )
+
+                if web_error:
+                    message += f" Web search details: {web_error}"
+
+                yield event(
+                    {
+                        "type": "error",
+                        "message": message,
+                    }
+                )
+
                 return
+
+            # 4. Continue with PDF evidence if web search fails.
+            # This is particularly important for hybrid mode.
+            if web_error and scope == "both":
+                print(
+                    "[HYBRID RESEARCH] Continuing with PDF evidence. "
+                    f"Web search warning: {web_error}"
+                )
 
             context_parts = []
             public_sources = []
@@ -496,18 +768,28 @@ async def research_stream(request: ResearchRequest):
                 evidence_text = evidence_text[:remaining]
                 used_context_chars += len(evidence_text)
                 context_parts.append(f"{label}\n{evidence_text}")
-                public_sources.append({
-                    "type": source.get("source_type", "PDF"),
-                    "filename": source["filename"],
-                    "page": source.get("page"),
-                    "chunk_index": source.get("chunk_index"),
-                    "distance": source.get("distance"),
-                    "url": source.get("url"),
-                    "retrieved": source.get("retrieved"),
-                })
+                public_sources.append(
+                    {
+                        "type": source.get("source_type", "PDF"),
+                        "filename": source["filename"],
+                        "page": source.get("page"),
+                        "chunk_index": source.get("chunk_index"),
+                        "distance": source.get("distance"),
+                        "url": source.get("url"),
+                        "retrieved": source.get("retrieved"),
+                    }
+                )
 
             context = "\n\n---\n\n".join(context_parts)
             yield event({"type": "sources", "sources": public_sources})
+            if web_error and scope == "both":
+                yield event({
+                    "type": "warning",
+                    "message": (
+                        "Web search was unavailable. "
+                        "The answer will use your uploaded PDF evidence."
+                    ),
+                })
 
             system_prompt = (
                 "You are Research X, a careful research assistant. "
@@ -531,6 +813,7 @@ async def research_stream(request: ResearchRequest):
                     {"role": "user", "content": user_prompt},
                 ],
                 "stream": True,
+                "think": False,
                 "keep_alive": KEEP_ALIVE,
                 "options": {
                     "num_ctx": NUM_CTX,
@@ -542,29 +825,126 @@ async def research_stream(request: ResearchRequest):
             }
 
             timeout = httpx.Timeout(300.0, connect=10.0)
+
+            generated_chars = 0
+            thinking_chars = 0
+            ollama_done = False
+            final_event = {}
+
             async with httpx.AsyncClient(timeout=timeout) as client:
-                async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as response:
+                async with client.stream(
+                    "POST", f"{OLLAMA_URL}/api/chat", json=payload
+                ) as response:
+
                     if response.is_error:
-                        body = (await response.aread()).decode("utf-8", errors="replace")
-                        yield event({
-                            "type": "error",
-                            "message": f"Ollama chat request failed ({response.status_code}): {body[:400]}",
-                        })
+                        body = (await response.aread()).decode(
+                            "utf-8", errors="replace"
+                        )
+
+                        yield event(
+                            {
+                                "type": "error",
+                                "message": (
+                                    f"Ollama chat failed "
+                                    f"({response.status_code}): {body[:500]}"
+                                ),
+                            }
+                        )
                         return
+
                     async for line in response.aiter_lines():
-                        if not line:
+                        if not line.strip():
                             continue
+
                         try:
                             item = json.loads(line)
                         except json.JSONDecodeError:
+                            print("[OLLAMA DEBUG] Invalid stream line:", line[:200])
                             continue
-                        token = item.get("message", {}).get("content", "")
+
+                        message = item.get("message") or {}
+
+                        token = message.get("content") or ""
+                        thinking = message.get("thinking") or ""
+
+                        if thinking:
+                            thinking_chars += len(thinking)
+
                         if token:
+                            generated_chars += len(token)
                             yield event({"type": "token", "content": token})
-                        if item.get("done"):
-                            yield event({"type": "done"})
+
+                        if item.get("error"):
+                            yield event(
+                                {
+                                    "type": "error",
+                                    "message": f"Ollama error: {item['error']}",
+                                }
+                            )
                             return
+
+                        if item.get("done"):
+                            ollama_done = True
+                            final_event = item
+
+                            print("\n[OLLAMA DEBUG] Generation completed")
+                            print("[OLLAMA DEBUG] Model:", item.get("model"))
+                            print("[OLLAMA DEBUG] Answer characters:", generated_chars)
+                            print("[OLLAMA DEBUG] Thinking characters:", thinking_chars)
+                            print(
+                                "[OLLAMA DEBUG] Done reason:", item.get("done_reason")
+                            )
+                            print(
+                                "[OLLAMA DEBUG] Evaluation count:",
+                                item.get("eval_count"),
+                            )
+                            print(
+                                "[OLLAMA DEBUG] Prompt evaluation count:",
+                                item.get("prompt_eval_count"),
+                            )
+
+                            break
+
+            if not ollama_done:
+                yield event(
+                    {
+                        "type": "error",
+                        "message": (
+                            "Ollama stream ended without a completion signal. "
+                            "Check the backend terminal."
+                        ),
+                    }
+                )
+                return
+
+            if generated_chars == 0:
+                done_reason = final_event.get("done_reason", "unknown")
+
+                print(
+                    "[OLLAMA DEBUG] Empty answer diagnosis:",
+                    {
+                        "thinking_chars": thinking_chars,
+                        "done_reason": done_reason,
+                        "eval_count": final_event.get("eval_count"),
+                        "prompt_eval_count": final_event.get("prompt_eval_count"),
+                    },
+                )
+
+                yield event(
+                    {
+                        "type": "error",
+                        "message": (
+                            "Ollama completed without producing final answer "
+                            f"text. Done reason: {done_reason}. "
+                            f"Thinking characters: {thinking_chars}. "
+                            "Check the backend terminal."
+                        ),
+                    }
+                )
+                return
+
             yield event({"type": "done"})
+
         except Exception as exc:
             yield event({"type": "error", "message": str(exc)})
 

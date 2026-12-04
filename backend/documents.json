@@ -1,12 +1,12 @@
 {
-  "532598ff-c75f-48bf-98dc-0e15817e2956": {
-    "document_id": "532598ff-c75f-48bf-98dc-0e15817e2956",
-    "filename": "Unsupervised Learning, Recommenders,.pdf",
-    "file_size": 350890,
-    "total_pages": 1,
-    "pages_with_text": 1,
-    "total_chunks": 1,
+  "cbe6b08c-148a-4047-a635-826822e916fc": {
+    "document_id": "cbe6b08c-148a-4047-a635-826822e916fc",
+    "filename": "Designing Adaptable ML Systems 041126.pdf",
+    "file_size": 2979844,
+    "total_pages": 52,
+    "pages_with_text": 52,
+    "total_chunks": 97,
     "status": "indexed",
-    "uploaded_at": "2026-12-04T15:52:11.299456+00:00"
+    "uploaded_at": "2026-12-04T16:40:21.440080+00:00"
   }
 }
